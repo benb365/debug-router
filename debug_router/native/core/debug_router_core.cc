@@ -55,6 +55,18 @@ class MessageHandlerCore : public processor::MessageHandler {
     return DebugRouterCore::GetInstance().CreateSession(source, target_id);
   }
 
+  void DestroySession(const MessageTransceiverPtr& source,
+                      int32_t session_id) override {
+    DebugRouterCore::GetInstance().DestroySession(source, session_id);
+  }
+
+  void OnSessionMessage(const MessageTransceiverPtr& source,
+                        const std::string& type, int32_t session_id,
+                        const std::string& message) override {
+    DebugRouterCore::GetInstance().DispatchSessionMessage(source, type,
+                                                          session_id, message);
+  }
+
   std::unordered_map<int, std::string> GetTargetList() override {
     std::vector<std::pair<int32_t, std::shared_ptr<NativeTarget>>> targets;
     auto& core = DebugRouterCore::GetInstance();
@@ -270,9 +282,10 @@ bool DebugRouterCore::RemoveConnection(
   }
   active_connection_count_.store(connections_.size(),
                                  std::memory_order_release);
-  if (connections_.empty()) {
-    NotifyConnectStateByMessage(DISCONNECTED);
-  }
+  const auto removed = ExtractSessions([&](const SessionRoute& route) {
+    return route.connection == transceiver;
+  });
+  FinishSessionCleanup(removed, connections_.empty());
   return true;
 }
 
@@ -282,7 +295,44 @@ void DebugRouterCore::ClearConnections() {
   current_transceiver_.reset();
   active_connection_count_.store(connections_.size(),
                                  std::memory_order_release);
-  if (became_disconnected) {
+  SessionMap removed;
+  sessions_.swap(removed);
+  FinishSessionCleanup(removed, became_disconnected);
+}
+
+template <typename Predicate>
+DebugRouterCore::SessionMap DebugRouterCore::ExtractSessions(
+    Predicate matches) {
+  SessionMap removed;
+  for (auto it = sessions_.begin(); it != sessions_.end();) {
+    if (matches(it->second)) {
+      removed.insert(sessions_.extract(it++));
+    } else {
+      ++it;
+    }
+  }
+  return removed;
+}
+
+void DebugRouterCore::FinishSessionCleanup(const SessionMap& removed,
+                                           bool became_disconnected) {
+  // A callback can close the remaining connections. Only the outermost
+  // cleanup reports that transition, after all its callbacks return.
+  const bool was_connected = became_disconnected || !connections_.empty();
+  const auto handler = removed.empty() ? nullptr : GetSessionHandler();
+  if (handler) {
+    struct CallbackScope {
+      bool& notifying;
+      const bool previous = notifying;
+      ~CallbackScope() { notifying = previous; }
+    } scope{notifying_session_destructions_};
+    notifying_session_destructions_ = true;
+    for (const auto& session : removed) {
+      handler->OnDestroySession(session.first);
+    }
+  }
+  if (!notifying_session_destructions_ && was_connected &&
+      connections_.empty()) {
     NotifyConnectStateByMessage(DISCONNECTED);
   }
 }
@@ -332,9 +382,48 @@ void DebugRouterCore::SendDataOnExecutor(const std::string& data,
   const auto connection = current_transceiver_;
   auto it = connections_.find(connection);
   if (it != connections_.end()) {
-    connection->Send(it->second->WrapCustomizedMessage(type, target_id, data,
-                                                       mark, is_object));
+    const bool use_target_id_key =
+        target_id > 0 && type != protocol::kRemoteDebugProtocolBodyData4CDP &&
+        it->second->IsSessionProtocol();
+    connection->Send(it->second->WrapCustomizedMessage(
+        type, target_id, data, mark, is_object, use_target_id_key));
   }
+}
+
+void DebugRouterCore::SendSessionData(int32_t session_id,
+                                      const std::string& type,
+                                      const std::string& data, bool is_object) {
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [=]() { SendSessionDataOnExecutor(session_id, type, data, is_object); },
+      /*run_now=*/true);
+}
+
+void DebugRouterCore::SendSessionDataAsync(int32_t session_id,
+                                           const std::string& type,
+                                           const std::string& data,
+                                           bool is_object) {
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [=]() { SendSessionDataOnExecutor(session_id, type, data, is_object); },
+      /*run_now=*/false);
+}
+
+void DebugRouterCore::SendSessionDataOnExecutor(int32_t session_id,
+                                                const std::string& type,
+                                                const std::string& data,
+                                                bool is_object) {
+  auto it = sessions_.find(session_id);
+  if (it == sessions_.end()) {
+    return;
+  }
+  const auto& route = it->second;
+  const auto connection = route.connection;
+  auto conn_it = connections_.find(connection);
+  if (conn_it == connections_.end()) {
+    return;
+  }
+  const int32_t wire_id = route.is_legacy ? route.target_id : session_id;
+  connection->Send(conn_it->second->WrapCustomizedMessage(
+      type, wire_id, data, -1, is_object, /*use_target_id_key=*/false));
 }
 
 int32_t DebugRouterCore::Plug(
@@ -397,16 +486,38 @@ void DebugRouterCore::Pull(int32_t target_id) {
   LOGI("pull target: " << target_id);
   std::vector<std::shared_ptr<DebugRouterTargetHandler>> handlers;
   decltype(active_targets_)::node_type removed;
+  bool was_active;
   {
     std::lock_guard lock(registry_mutex_);
     handlers = SnapshotHandlers(target_handler_map_);
     removed = active_targets_.extract(target_id);
-    if (!removed) {
+    was_active = !removed.empty();
+    if (!was_active) {
       removed = inactive_targets_.extract(target_id);
     }
   }
 
-  FlushTargetListToAllConnections();
+  thread::DebugRouterExecutor::GetInstance().Post(
+      [this, target_id, was_active]() {
+        const auto sessions =
+            ExtractSessions([target_id](const SessionRoute& route) {
+              return route.target_id == target_id;
+            });
+        for (const auto& [session_id, route] : sessions) {
+          if (route.is_legacy) {
+            continue;
+          }
+          auto it = connections_.find(route.connection);
+          if (it != connections_.end() && it->second->IsSessionProtocol()) {
+            const auto processor = it->second;
+            processor->SendSessionDestroyed(session_id);
+          }
+        }
+        if (was_active) {
+          FlushTargetListOnExecutor();
+        }
+        FinishSessionCleanup(sessions);
+      });
   for (const auto& handler : handlers) {
     handler->OnTargetDestroy(target_id);
   }
@@ -417,6 +528,12 @@ void DebugRouterCore::SetSessionHandler(
   auto replacement = handler;
   std::lock_guard lock(registry_mutex_);
   session_handler_.swap(replacement);
+}
+
+std::shared_ptr<DebugRouterSessionHandler> DebugRouterCore::GetSessionHandler()
+    const {
+  std::lock_guard lock(registry_mutex_);
+  return session_handler_;
 }
 
 processor::CreateSessionResult DebugRouterCore::CreateSession(
@@ -450,6 +567,39 @@ processor::CreateSessionResult DebugRouterCore::CreateSession(
   }
   handler->OnDestroySession(session_id);
   return {-1, -1, "connection or target closed"};
+}
+
+void DebugRouterCore::DispatchSessionMessage(
+    const MessageTransceiverPtr& source, const std::string& type,
+    int32_t session_id, const std::string& message) {
+  auto it = sessions_.find(session_id);
+  if (it == sessions_.end() || it->second.connection != source) {
+    LOGW("Dropping message for unknown session on this connection: "
+         << session_id);
+    return;
+  }
+  if (auto handler = GetSessionHandler()) {
+    handler->OnSessionMessage(session_id, type, message);
+  }
+}
+
+void DebugRouterCore::DestroySession(const MessageTransceiverPtr& source,
+                                     int32_t session_id) {
+  auto it = sessions_.find(session_id);
+  if (it == sessions_.end() || it->second.connection != source) {
+    LOGW("Ignoring destroy for unknown session on this connection: "
+         << session_id);
+    return;
+  }
+  sessions_.erase(it);
+  auto conn_it = connections_.find(source);
+  if (conn_it != connections_.end()) {
+    const auto processor = conn_it->second;
+    processor->SendSessionDestroyed(session_id);
+  }
+  if (auto handler = GetSessionHandler()) {
+    handler->OnDestroySession(session_id);
+  }
 }
 
 void DebugRouterCore::Report(const std::string& eventName,

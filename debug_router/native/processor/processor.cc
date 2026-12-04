@@ -70,7 +70,12 @@ void Processor::process(const Json::Value &root) {
     if (custom->Is4CDP()) {
       auto cdp = custom->AsCDP();
       if (cdp && cdp->client_id_ == client_id) {
-        processMessage("CDP", cdp->target_id_, cdp->message_);
+        if (IsSessionProtocol()) {
+          processSessionMessage(protocol::kRemoteDebugProtocolBodyData4CDP,
+                                cdp->target_id_, cdp->message_);
+        } else {
+          processMessage("CDP", cdp->target_id_, cdp->message_);
+        }
       }
     } else if (custom->Is4D2RStopAtEntry()) {
       if (custom->client_id_ == client_id) {
@@ -92,8 +97,9 @@ void Processor::process(const Json::Value &root) {
       FlushTargetList();
     } else if (custom->Is4CreateSession()) {
       createSession(custom->AsCreateSession());
-    } else if (custom->Is4DestroySession() || custom->Is4SessionCreated() ||
-               custom->Is4SessionDestroyed()) {
+    } else if (custom->Is4DestroySession()) {
+      destroySession(custom->AsDestroySession());
+    } else if (custom->Is4SessionCreated() || custom->Is4SessionDestroyed()) {
       return;
     } else if (custom->Is4MessageHandler()) {
       LOGI("HandleAppAction");
@@ -102,7 +108,11 @@ void Processor::process(const Json::Value &root) {
       LOGI("extension");
       auto ext = custom->AsExtension();
       if (ext && ext->client_id_ == client_id) {
-        processMessage(custom->type_, ext->target_id_, ext->message_);
+        if (IsSessionProtocol() && !ext->use_target_id_key_) {
+          processSessionMessage(custom->type_, ext->target_id_, ext->message_);
+        } else {
+          processMessage(custom->type_, ext->target_id_, ext->message_);
+        }
       }
     }
   }
@@ -120,7 +130,8 @@ std::string Processor::wrapStopAtEntryMessage(
 std::string Processor::WrapCustomizedMessage(const std::string &type,
                                              int target_id,
                                              const std::string &message,
-                                             int mark, bool isObject) {
+                                             int mark, bool isObject,
+                                             bool use_target_id_key) {
   // handle legacy message type
   if (type == protocol::kRemoteDebugProtocolBodyData4Custom4R2DStopAtEntry ||
       type ==
@@ -135,10 +146,24 @@ std::string Processor::WrapCustomizedMessage(const std::string &type,
   cdp_data->target_id_ = target_id;
   cdp_data->message_ = message;
   cdp_data->is_object_ = isObject;
+  cdp_data->use_target_id_key_ = use_target_id_key;
   std::shared_ptr<protocol::RemoteDebugProtocolBody> custom =
       protocol::RemoteDebugProtocol::CreateProtocolBody4Custom(type, client_id,
                                                                cdp_data);
   return protocol::RemoteDebugProtocol::Stringify(custom, mark);
+}
+
+void Processor::SendSessionDestroyed(int32_t session_id) {
+  if (!IsSessionProtocol()) {
+    return;
+  }
+  auto data = std::make_shared<protocol::CustomData4SessionDestroyed>();
+  data->client_id_ = client_id_;
+  data->session_id_ = session_id;
+  auto body =
+      protocol::RemoteDebugProtocol::CreateProtocolBody4SessionDestroyed(
+          client_id_, data);
+  connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
 }
 
 void Processor::FlushTargetList() { targetList(); }
@@ -182,6 +207,17 @@ void Processor::createSession(
   auto body = protocol::RemoteDebugProtocol::CreateProtocolBody4SessionCreated(
       client_id, created_data);
   connection_->Send(protocol::RemoteDebugProtocol::Stringify(body));
+}
+
+void Processor::destroySession(
+    const std::shared_ptr<protocol::CustomData4DestroySession> &destroy_data) {
+  if (!IsSessionProtocol() || !destroy_data ||
+      destroy_data->client_id_ != client_id_) {
+    return;
+  }
+  if (message_handler_) {
+    message_handler_->DestroySession(connection_, destroy_data->session_id_);
+  }
 }
 
 void Processor::joinRoom() {
@@ -289,6 +325,14 @@ void Processor::processMessage(const std::string &type, int target_id,
                                const std::string &message) {
   if (message_handler_) {
     message_handler_->OnMessage(connection_, type, target_id, message);
+  }
+}
+
+void Processor::processSessionMessage(const std::string &type,
+                                      int32_t session_id,
+                                      const std::string &message) {
+  if (message_handler_) {
+    message_handler_->OnSessionMessage(connection_, type, session_id, message);
   }
 }
 

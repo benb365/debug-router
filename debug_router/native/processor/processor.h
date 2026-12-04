@@ -24,16 +24,20 @@ class Processor {
   Processor(core::MessageTransceiverPtr connection,
             MessageHandler *message_handler);
   void Process(const std::string &message);
+  void SendSessionDestroyed(int32_t session_id);
   std::string WrapCustomizedMessage(const std::string &type, int target_id,
                                     const std::string &message, int mark,
-                                    bool isObject = false);
+                                    bool isObject = false,
+                                    bool use_target_id_key = false);
   void FlushTargetList();
+  bool IsSessionProtocol() const;
 
  private:
   void registerDevice(const protocol::RemoteDebugProtocolBodyData4Init &init);
-  bool IsSessionProtocol() const;
   void createSession(
       const std::shared_ptr<protocol::CustomData4CreateSession> &create_data);
+  void destroySession(
+      const std::shared_ptr<protocol::CustomData4DestroySession> &destroy_data);
   void joinRoom();
   void reportError(const std::string &error);
   void targetList();
@@ -41,6 +45,8 @@ class Processor {
   void openCard(const std::string &url);
   void processMessage(const std::string &type, int target_id,
                       const std::string &message);
+  void processSessionMessage(const std::string &type, int32_t session_id,
+                             const std::string &message);
   void HandleAppAction(
       const std::shared_ptr<protocol::RemoteDebugProtocolBodyData4Custom>
           custom_data);

@@ -69,6 +69,21 @@ class MockMessageHandler final : public MessageHandler {
     message_body = message;
   }
 
+  void OnSessionMessage(const core::MessageTransceiverPtr &source,
+                        const std::string &type, int32_t session_id,
+                        const std::string &message) override {
+    session_source = source;
+    session_type = type;
+    session_id_ = session_id;
+    session_body = message;
+  }
+
+  void DestroySession(const core::MessageTransceiverPtr &source,
+                      int32_t session_id) override {
+    destroy_source = source;
+    destroyed_session_id = session_id;
+  }
+
   void OpenCard(const std::string &) override {}
   void ChangeRoomServer(const std::string &, const std::string &) override {}
   void ReportError(const std::string &) override {}
@@ -83,6 +98,12 @@ class MockMessageHandler final : public MessageHandler {
   int32_t message_target = -1;
   std::string message_body;
   core::MessageTransceiverPtr create_source;
+  core::MessageTransceiverPtr session_source;
+  core::MessageTransceiverPtr destroy_source;
+  std::string session_type;
+  std::string session_body;
+  int32_t session_id_ = -1;
+  int32_t destroyed_session_id = -1;
   int32_t create_target = -1;
   CreateSessionResult create_result{17, std::nullopt, std::nullopt};
 };
@@ -132,6 +153,7 @@ TEST(ProcessorTest, IsolatesClientIdAndProtocolVersionPerConnection) {
 
   processor_a.Process(cdp_for_101);
   EXPECT_EQ(handler.message_source, conn_a);
+  EXPECT_EQ(handler.session_source, nullptr);
 
   Json::Value wrapped_a =
       ParseJson(processor_a.WrapCustomizedMessage("CDP", 7, "msg-a", 11));
@@ -304,14 +326,113 @@ TEST(ProcessorTest, IgnoresOtherSessionControlMessages) {
   conn->sent_messages.clear();
   auto message = ParseJson(kCreateSession);
   message["data"]["data"]["session_id"] = 17;
-  for (const char *type :
-       {"DestroySession", "SessionCreated", "SessionDestroyed"}) {
+  for (const char *type : {"SessionCreated", "SessionDestroyed"}) {
     message["data"]["type"] = type;
     processor.Process(message.toStyledString());
   }
   EXPECT_EQ(handler.create_source, nullptr);
   EXPECT_EQ(handler.message_source, nullptr);
+  EXPECT_EQ(handler.session_source, nullptr);
+  EXPECT_EQ(handler.destroy_source, nullptr);
   EXPECT_TRUE(conn->sent_messages.empty());
+}
+
+TEST(ProcessorTest, RoutesCdpByProtocolVersionAndExtensionKey) {
+  MockMessageHandler handler;
+  auto conn = std::make_shared<MockTransceiver>("");
+  Processor processor(conn, &handler);
+  processor.Process(kSessionInit);
+  processor.Process(R"({"event":"Customized","data":{"type":"CDP",
+    "sender":101,"data":{"client_id":101,"session_id":17,"message":"command"}}})");
+  EXPECT_EQ(handler.session_source, conn);
+  EXPECT_EQ(handler.session_type, "CDP");
+  EXPECT_EQ(handler.session_id_, 17);
+  EXPECT_EQ(handler.session_body, "command");
+  EXPECT_EQ(handler.message_source, nullptr);
+  processor.Process(R"({"event":"Customized","data":{"type":"xdb_jsb",
+    "sender":101,"data":{"client_id":101,"session_id":19,"message":"session"}}})");
+  EXPECT_EQ(handler.session_source, conn);
+  EXPECT_EQ(handler.session_type, "xdb_jsb");
+  EXPECT_EQ(handler.session_id_, 19);
+  EXPECT_EQ(handler.session_body, "session");
+  EXPECT_EQ(handler.message_source, nullptr);
+
+  handler.session_source.reset();
+  processor.Process(R"({"event":"Customized","data":{"type":"xdb_jsb",
+    "sender":101,"data":{"client_id":101,"target_id":23,"message":"target"}}})");
+  EXPECT_EQ(handler.message_source, conn);
+  EXPECT_EQ(handler.message_type, "xdb_jsb");
+  EXPECT_EQ(handler.message_target, 23);
+  EXPECT_EQ(handler.message_body, "target");
+  EXPECT_EQ(handler.session_source, nullptr);
+
+  handler.message_source.reset();
+  processor.Process(R"({"event":"Customized","data":{"type":"xdb_jsb",
+    "sender":101,"data":{"client_id":202,"session_id":31,"message":"wrong client"}}})");
+  EXPECT_EQ(handler.session_source, nullptr);
+  EXPECT_EQ(handler.message_source, nullptr);
+
+  processor.Process(R"({"event":"Customized","data":{"type":"CDP",
+    "sender":101,"data":{"client_id":202,"session_id":32,"message":"wrong client"}}})");
+  EXPECT_EQ(handler.session_source, nullptr);
+  EXPECT_EQ(handler.message_source, nullptr);
+
+  auto legacy_conn = std::make_shared<MockTransceiver>("");
+  Processor legacy(legacy_conn, &handler);
+  legacy.Process(R"({"event":"Initialize","data":101})");
+  legacy.Process(R"({"event":"Customized","data":{"type":"CDP",
+    "sender":101,"data":{"client_id":101,"session_id":29,"message":"legacy"}}})");
+  EXPECT_EQ(handler.message_source, legacy_conn);
+  EXPECT_EQ(handler.message_target, 29);
+  EXPECT_EQ(handler.message_body, "legacy");
+  EXPECT_EQ(handler.session_source, nullptr);
+}
+
+TEST(ProcessorTest, DestroySessionValidatesClientAndSendsDestroyedEvent) {
+  MockMessageHandler handler;
+  auto conn = std::make_shared<MockTransceiver>("");
+  Processor processor(conn, &handler);
+  processor.Process(kSessionInit);
+  processor.Process(R"({"event":"Customized","data":{"type":"DestroySession",
+    "sender":1,"data":{"client_id":202,"session_id":17}}})");
+  EXPECT_EQ(handler.destroy_source, nullptr);
+  processor.Process(R"({"event":"Customized","data":{"type":"DestroySession",
+    "sender":1,"data":{"client_id":101,"session_id":17}}})");
+  EXPECT_EQ(handler.destroy_source, conn);
+  EXPECT_EQ(handler.destroyed_session_id, 17);
+  processor.SendSessionDestroyed(17);
+  ASSERT_EQ(conn->sent_messages.size(), 2u);
+  const auto destroyed = ParseJson(conn->sent_messages.back());
+  EXPECT_EQ(destroyed["data"]["type"], "SessionDestroyed");
+  EXPECT_EQ(destroyed["data"]["sender"], Json::Value(101));
+  EXPECT_EQ(destroyed["data"]["data"]["client_id"], Json::Value(101));
+  EXPECT_EQ(destroyed["data"]["data"]["session_id"], Json::Value(17));
+
+  auto legacy_conn = std::make_shared<MockTransceiver>("");
+  Processor legacy(legacy_conn, &handler);
+  legacy.Process(R"({"event":"Initialize","data":101})");
+  legacy_conn->sent_messages.clear();
+  legacy.Process(R"({"event":"Customized","data":{"type":"DestroySession",
+    "sender":1,"data":{"client_id":101,"session_id":17}}})");
+  EXPECT_EQ(handler.destroy_source, conn);
+  EXPECT_TRUE(legacy_conn->sent_messages.empty());
+  legacy.SendSessionDestroyed(17);
+  EXPECT_TRUE(legacy_conn->sent_messages.empty());
+}
+
+TEST(ProcessorTest, WrapCustomizedMessageSelectsTargetIdField) {
+  MockMessageHandler handler;
+  auto conn = std::make_shared<MockTransceiver>("");
+  Processor processor(conn, &handler);
+  processor.Process(kSessionInit);
+  const auto session =
+      ParseJson(processor.WrapCustomizedMessage("xdb_jsb", 9, "msg", 0));
+  EXPECT_TRUE(session["data"]["data"].isMember("session_id"));
+  EXPECT_FALSE(session["data"]["data"].isMember("target_id"));
+  const auto target = ParseJson(
+      processor.WrapCustomizedMessage("xdb_jsb", 9, "msg", 0, false, true));
+  EXPECT_TRUE(target["data"]["data"].isMember("target_id"));
+  EXPECT_FALSE(target["data"]["data"].isMember("session_id"));
 }
 
 }  // namespace

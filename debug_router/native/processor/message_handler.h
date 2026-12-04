@@ -31,6 +31,11 @@ class MessageHandler {
   virtual void OnMessage(const core::MessageTransceiverPtr &source,
                          const std::string &type, int target_id,
                          const std::string &message) = 0;
+  virtual void OnSessionMessage(const core::MessageTransceiverPtr &source,
+                                const std::string &type, int32_t session_id,
+                                const std::string &message) = 0;
+  virtual void DestroySession(const core::MessageTransceiverPtr &source,
+                              int32_t session_id) = 0;
   virtual void OpenCard(const std::string &url) = 0;
   virtual std::string HandleAppAction(const std::string &method,
                                       const std::string &params) = 0;

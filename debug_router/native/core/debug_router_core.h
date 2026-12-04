@@ -85,6 +85,11 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void SendDataAsync(const std::string &data, const std::string &type,
                      int32_t target_id, int32_t mark, bool is_object);
 
+  void SendSessionData(int32_t session_id, const std::string &type,
+                       const std::string &data, bool is_object = false);
+  void SendSessionDataAsync(int32_t session_id, const std::string &type,
+                            const std::string &data, bool is_object = false);
+
   int32_t Plug(const std::shared_ptr<core::NativeTarget> &target);
 
   int32_t GetUSBPort();
@@ -183,6 +188,11 @@ class DebugRouterCore : public MessageTransceiverDelegate {
  private:
   processor::CreateSessionResult CreateSession(
       const MessageTransceiverPtr &source, int32_t target_id);
+  void DestroySession(const MessageTransceiverPtr &source, int32_t session_id);
+  void DispatchSessionMessage(const MessageTransceiverPtr &source,
+                              const std::string &type, int32_t session_id,
+                              const std::string &message);
+  std::shared_ptr<DebugRouterSessionHandler> GetSessionHandler() const;
   void DispatchGlobalMessage(const std::string &type,
                              const std::string &message);
   bool AddConnection(const MessageTransceiverPtr &transceiver);
@@ -194,6 +204,8 @@ class DebugRouterCore : public MessageTransceiverDelegate {
   void SendOnExecutor(const std::string &message);
   void SendDataOnExecutor(const std::string &data, const std::string &type,
                           int32_t target_id, int32_t mark, bool is_object);
+  void SendSessionDataOnExecutor(int32_t session_id, const std::string &type,
+                                 const std::string &data, bool is_object);
   bool ShouldServerRun() const;
   void UpdateServerState();
   bool HasActiveConnection() const;
@@ -221,8 +233,14 @@ class DebugRouterCore : public MessageTransceiverDelegate {
     int32_t target_id = -1;
     bool is_legacy = false;
   };
+  using SessionMap = std::unordered_map<int32_t, SessionRoute>;
+  template <typename Predicate>
+  SessionMap ExtractSessions(Predicate matches);
+  void FinishSessionCleanup(const SessionMap &removed,
+                            bool became_disconnected = false);
+  bool notifying_session_destructions_{false};
   int32_t next_session_id_{1};
-  std::unordered_map<int32_t, SessionRoute> sessions_;
+  SessionMap sessions_;
   // Deprecated: broadcasts legacy global DebugRouter.State notifications.
   void NotifyConnectStateByMessage(ConnectionState state);
   std::string GetConnectionStateMsg(ConnectionState state);
